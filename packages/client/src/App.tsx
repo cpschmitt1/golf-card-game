@@ -358,6 +358,7 @@ export default function App() {
           onDiscard={() => socket.emit('game:discard', {}, reportIfError)}
           onReport={reportToServer}
           nudgeAvailable={features.nudge}
+          peekNudgeAvailable={!!features.peekNudge}
           onNudge={(done) => socket.emit('game:nudge', {}, done)}
           onNextHole={() => socket.emit('game:nextHole', {}, reportIfError)}
           onEndMatch={() => socket.emit('game:endMatch', {}, reportIfError)}

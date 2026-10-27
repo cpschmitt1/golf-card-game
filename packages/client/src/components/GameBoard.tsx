@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AckResponse, GameStateView } from '@golf/engine';
+import type { AckResponse, GameStateView, NudgeResult } from '@golf/engine';
 import { CardView } from './CardView.js';
 import { PlayerGridView } from './PlayerGridView.js';
 import { ScoresPanel } from './ScoresPanel.js';
@@ -15,9 +15,12 @@ interface GameBoardProps {
   onDiscard: () => void;
   /** False when the server is too old to support nudging, so the button is hidden entirely. */
   nudgeAvailable: boolean;
+  /** Whether the server can also nudge players who haven't chosen their peek cards yet. */
+  peekNudgeAvailable: boolean;
   /** Sends a note about a problem on this device to the server log. */
   onReport: (kind: string, detail: string) => void;
-  onNudge: (done: (res: AckResponse<null>) => void) => void;
+  /** `data` is null from servers that predate NudgeResult. */
+  onNudge: (done: (res: AckResponse<NudgeResult | null>) => void) => void;
   onNextHole: () => void;
   onEndMatch: () => void;
   onPlayAgain: (done: (res: AckResponse<null>) => void) => void;
@@ -33,6 +36,7 @@ export function GameBoard({
   onSwap,
   onDiscard,
   nudgeAvailable,
+  peekNudgeAvailable,
   onReport,
   onNudge,
   onNextHole,
@@ -86,10 +90,11 @@ export function GameBoard({
     if (state.matchComplete) setScoresOpen(true);
   }, [state.matchComplete]);
 
-  // A nudge result only describes whoever was up when it was sent.
+  // A nudge result only describes whoever it was sent to: reset when the turn moves on, a new hole
+  // starts, or someone in the peek phase finishes choosing their cards.
   useEffect(() => {
     setNudge(null);
-  }, [state.currentPlayerId]);
+  }, [state.currentPlayerId, state.holeNumber, state.playersAwaitingPeek.length]);
 
   // Phones have no hover, so tapping the "D" chip briefly spells it out as "Dealer".
   useEffect(() => {
@@ -151,7 +156,17 @@ export function GameBoard({
       {dealerLabelOpen ? 'Dealer' : 'D'}
     </span>
   );
-  const canNudge = nudgeAvailable && !isMyTurn && !!state.currentPlayerId && (state.phase === 'turn' || state.phase === 'final-turns');
+  const canNudgeTurn = nudgeAvailable && !isMyTurn && !!state.currentPlayerId && (state.phase === 'turn' || state.phase === 'final-turns');
+  // In the peek phase everyone acts at once, so the nudge goes to whoever hasn't chosen their
+  // cards yet, and only someone who already has can send it.
+  const waitingToPeek = state.players.filter((p) => state.playersAwaitingPeek.includes(p.id));
+  const canNudgePeek = peekNudgeAvailable && state.phase === 'peek' && !amAwaitingPeek && waitingToPeek.length > 0;
+  const canNudge = canNudgeTurn || canNudgePeek;
+  const nudgeLabel = canNudgePeek
+    ? waitingToPeek.length === 1
+      ? `👋 Nudge ${waitingToPeek[0].name}`
+      : `👋 Nudge ${waitingToPeek.length} players`
+    : `👋 Nudge ${currentPlayerName}`;
 
   // Play Again used to fail silently (no spinner, and server errors never reached this screen), so
   // it now shows progress, shows a rejection, and gives up visibly if the server never answers.
@@ -168,7 +183,13 @@ export function GameBoard({
   }
 
   function handleNudge() {
-    onNudge((res) => setNudge(res.ok ? { sent: true, message: `Nudge sent to ${currentPlayerName}.` } : { sent: false, message: res.error }));
+    onNudge((res) => {
+      if (!res.ok) return setNudge({ sent: false, message: res.error });
+      // Older servers answer with no details; they only ever nudge the player whose turn it is.
+      if (!res.data) return setNudge({ sent: true, message: `Nudge sent to ${currentPlayerName}.` });
+      const skipped = res.data.skipped.map((s) => ` ${s.name} ${s.reason}.`).join('');
+      setNudge({ sent: true, message: `Nudge sent to ${res.data.nudged.join(', ')}.${skipped}` });
+    });
   }
 
   return (
@@ -216,7 +237,7 @@ export function GameBoard({
       {canNudge && (
         <div className="nudge-row">
           <button className="nudge-button" disabled={nudge?.sent === true} onClick={handleNudge}>
-            👋 Nudge {currentPlayerName}
+            {nudgeLabel}
           </button>
           {nudge && <span className={nudge.sent ? 'hint' : 'error-text'}>{nudge.message}</span>}
         </div>

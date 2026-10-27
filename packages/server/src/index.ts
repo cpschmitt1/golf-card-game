@@ -22,6 +22,7 @@ import {
   type ChatMessage,
   type ClientToServerEvents,
   type GameState,
+  type NudgeResult,
   type ServerToClientEvents,
 } from '@golf/engine';
 
@@ -263,6 +264,64 @@ function notifyOnStateChange(previous: GameState, room: RoomRecord): void {
       body: turnMessage(next),
     });
   }
+}
+
+/**
+ * Peek-phase nudge: reminds everyone who still hasn't chosen their two cards. Each person has
+ * their own cooldown (kept separate from the turn nudge, so being nudged to peek doesn't block a
+ * later "it's your turn" nudge). Returns who was reached and why anyone wasn't; throws only if
+ * nobody could be reached, with the reasons spelled out.
+ */
+async function nudgePeekStragglers(room: RoomRecord, state: GameState, nudgerId: string): Promise<NudgeResult> {
+  if (state.playersAwaitingPeek.includes(nudgerId)) {
+    throw new GolfEngineError('PEEK_FIRST', 'Choose your own cards first, then you can nudge the others.');
+  }
+  const nudger = state.players.find((p) => p.id === nudgerId);
+  const waiting = state.players.filter((p) => state.playersAwaitingPeek.includes(p.id));
+  if (waiting.length === 0) throw new GolfEngineError('NOBODY_WAITING', 'Everyone has already chosen their cards.');
+
+  const nudged: string[] = [];
+  const skipped: NudgeResult['skipped'] = [];
+
+  for (const target of waiting) {
+    const key = `peek:${target.id}`;
+    const previous = room.lastNudgeAtByTarget.get(key);
+    const waitMs = previous === undefined ? 0 : previous + NUDGE_COOLDOWN_MS - Date.now();
+    if (waitMs > 0) {
+      skipped.push({ name: target.name, reason: `was nudged recently — you can nudge again in ${Math.ceil(waitMs / 60000)} min` });
+      continue;
+    }
+    // Claim the cooldown before awaiting so two simultaneous nudges can't both get through.
+    room.lastNudgeAtByTarget.set(key, Date.now());
+    const release = () => {
+      if (previous === undefined) room.lastNudgeAtByTarget.delete(key);
+      else room.lastNudgeAtByTarget.set(key, previous);
+    };
+
+    if (!(await getPushSubscription(target.id))) {
+      release();
+      skipped.push({ name: target.name, reason: "hasn't turned on notifications" });
+      continue;
+    }
+    // They may have chosen their cards (or the phase moved on) while we were checking.
+    const latest = room.gameState;
+    if (!latest || latest.phase !== 'peek' || !latest.playersAwaitingPeek.includes(target.id)) {
+      release();
+      skipped.push({ name: target.name, reason: 'just chose their cards' });
+      continue;
+    }
+
+    pushUnlessFocused(room, target.id, {
+      title: 'Golf Card Game',
+      body: `Nudge from ${nudger?.name ?? 'a player'}: Hole ${latest.holeNumber} — time to peek!`,
+    });
+    nudged.push(target.name);
+  }
+
+  if (nudged.length === 0) {
+    throw new GolfEngineError('NUDGE_NOBODY_REACHED', skipped.map((s) => `${s.name} ${s.reason}.`).join(' '));
+  }
+  return { nudged, skipped };
 }
 
 io.on('connection', (socket: Socket<ClientToServerEvents, ServerToClientEvents, object, SocketData>) => {
@@ -515,7 +574,7 @@ io.on('connection', (socket: Socket<ClientToServerEvents, ServerToClientEvents, 
   });
 
   socket.on('server:features', (_payload, callback) => {
-    ack(callback, () => ({ chat: true, nudge: true }));
+    ack(callback, () => ({ chat: true, nudge: true, peekNudge: true }));
   });
 
   socket.on('chat:send', ({ text }, callback) => {
@@ -553,6 +612,17 @@ io.on('connection', (socket: Socket<ClientToServerEvents, ServerToClientEvents, 
       const room = requireRoom(socket.data.roomCode);
       const state = requireGameState(room);
       const nudgerId = requirePlayerId(socket);
+      if (state.phase === 'peek') {
+        const result = await nudgePeekStragglers(room, state, nudgerId);
+        logEvent('nudge_sent', {
+          ...actor(socket),
+          phase: 'peek',
+          targets: result.nudged.join(','),
+          skipped: result.skipped.length ? result.skipped.map((s) => `${s.name} ${s.reason}`).join('; ') : undefined,
+        });
+        callback({ ok: true, data: result });
+        return;
+      }
       if (state.phase !== 'turn' && state.phase !== 'final-turns') {
         throw new GolfEngineError('NOT_IN_TURNS', 'Nudging only works while turns are being played.');
       }
@@ -589,8 +659,8 @@ io.on('connection', (socket: Socket<ClientToServerEvents, ServerToClientEvents, 
         title: 'Golf Card Game',
         body: `Nudge from ${nudger?.name ?? 'a player'}: ${turnMessage(latest)}`,
       });
-      logEvent('nudge_sent', { ...actor(socket), target: target.name });
-      callback({ ok: true, data: null });
+      logEvent('nudge_sent', { ...actor(socket), phase: latest.phase, targets: target.name });
+      callback({ ok: true, data: { nudged: [target.name], skipped: [] } });
     } catch (err) {
       if (claimed) {
         // The nudge never went out, so don't burn the cooldown.

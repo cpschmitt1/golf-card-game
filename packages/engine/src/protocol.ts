@@ -45,6 +45,14 @@ export interface PushSubscriptionData {
 export interface ServerFeatures {
   chat: boolean;
   nudge: boolean;
+  /** Nudging players who haven't chosen their peek cards. Servers that predate it omit this. */
+  peekNudge?: boolean;
+}
+
+/** Who a nudge reached and, for anyone it didn't, why (in words that follow the name). */
+export interface NudgeResult {
+  nudged: string[];
+  skipped: { name: string; reason: string }[];
 }
 
 /** A problem the app noticed on the player's device, forwarded so it can be logged on the server. */
@@ -93,8 +101,9 @@ export interface ClientToServerEvents {
   'server:features': (payload: Record<string, never>, ack: (res: AckResponse<ServerFeatures>) => void) => void;
   /** Posts a message to everyone in the sender's room. Rate-limited on the server. */
   'chat:send': (payload: { text: string }, ack: (res: AckResponse<null>) => void) => void;
-  /** Sends the player whose turn it is a reminder push. Rate-limited per target on the server. */
-  'game:nudge': (payload: Record<string, never>, ack: (res: AckResponse<null>) => void) => void;
+  /** Reminds the player whose turn it is, or (in the peek phase) everyone who hasn't chosen their
+   *  cards yet. Rate-limited per target on the server. */
+  'game:nudge': (payload: Record<string, never>, ack: (res: AckResponse<NudgeResult>) => void) => void;
   /** Registers (or re-registers) this player's push subscription. Safe to call repeatedly. */
   'push:subscribe': (payload: { subscription: PushSubscriptionData }, ack: (res: AckResponse<null>) => void) => void;
   /** Reports whether this player's tab is currently focused/visible, so the server can skip

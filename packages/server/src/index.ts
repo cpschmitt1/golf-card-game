@@ -746,9 +746,10 @@ io.on('connection', (socket: Socket<ClientToServerEvents, ServerToClientEvents, 
 
   socket.on('presence:focus', ({ focused }, callback) => {
     ack(callback, () => {
-      const room = requireRoom(socket.data.roomCode);
-      const playerId = requirePlayerId(socket);
-      room.focusedByPlayerId.set(playerId, focused);
+      // Also used by the app as a cheap "is the connection alive?" check when it returns to the
+      // foreground, including from the start screen, so not being in a room is not an error.
+      const room = socket.data.roomCode ? rooms.get(socket.data.roomCode) : undefined;
+      if (room && socket.data.playerId) room.focusedByPlayerId.set(socket.data.playerId, focused);
       return null;
     });
   });

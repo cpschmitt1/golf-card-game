@@ -139,7 +139,49 @@ export default function App() {
     // in which case the 'connect' event above already fired and won't fire again.
     if (socket.connected) attemptResume();
 
+    // An iPhone freezes a backgrounded app and silently drops its connection, but the app still
+    // believes it's connected until Socket.IO's own heartbeat times out, up to about a minute
+    // later. Until then the screen can show an old turn. So when the app comes back, test the
+    // connection with a quick round trip and, if nothing answers, reconnect right away: that
+    // re-runs attemptResume, which fetches the current game state.
+    let hiddenAt: number | null = null;
+
+    function checkConnectionOnReturn() {
+      if (!socket.connected) return; // already reconnecting by itself (retries every few seconds)
+      let answered = false;
+      const timer = setTimeout(() => {
+        if (answered) return;
+        socket.disconnect();
+        // disconnect() just recorded "now" as when the connection dropped; the real gap started when the app was hidden.
+        lastDisconnect = { reason: 'no answer when the app returned to the foreground', at: hiddenAt ?? Date.now() };
+        socket.connect();
+      }, 3000);
+      // presence:focus is answered by every server version, even when you're not in a room, so any
+      // reply (including an error) proves the connection is alive.
+      socket.emit('presence:focus', { focused: document.visibilityState === 'visible' && document.hasFocus() }, () => {
+        answered = true;
+        clearTimeout(timer);
+      });
+    }
+
+    function handleVisibility() {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+      } else {
+        checkConnectionOnReturn();
+      }
+    }
+    function handleOnline() {
+      checkConnectionOnReturn();
+    }
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('pageshow', handleOnline);
+
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('pageshow', handleOnline);
       socket.off('connect', attemptResume);
       socket.off('disconnect', handleDisconnect);
       socket.off('lobby:update', handleLobby);

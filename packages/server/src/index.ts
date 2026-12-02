@@ -77,11 +77,12 @@ interface SocketData {
 type GolfSocket = Socket<ClientToServerEvents, ServerToClientEvents, object, SocketData>;
 
 /**
- * Which socket and event is being handled right now. Socket.IO runs the onAny listener and the
- * event's own handler back to back in the same tick, so setting this in onAny is enough for
- * `ack` (below) to say which action it just rejected.
+ * Which socket and event each acknowledgement callback belongs to, so `ack` (below) can say which
+ * action it just rejected. This is keyed by the callback itself because Socket.IO runs the onAny
+ * listener when a packet is parsed but the event's handler a tick later: with two taps arriving
+ * together, a single "current event" variable would name the wrong one.
  */
-let currentCall: { event: string; socket: GolfSocket } | null = null;
+const callContexts = new WeakMap<object, { event: string; socket: GolfSocket }>();
 
 /** Room code and player name for log lines, if this socket is in a room. */
 function actor(socket: GolfSocket): { room?: string; by?: string } {
@@ -108,12 +109,13 @@ function ack<T>(callback: (res: AckResponse<T>) => void, fn: () => T): void {
     callback({ ok: true, data: fn() });
   } catch (err) {
     const message = err instanceof GolfEngineError || err instanceof Error ? err.message : 'Unknown error';
-    if (currentCall) {
+    const context = callContexts.get(callback);
+    if (context) {
       logEvent('action_rejected', {
-        action: currentCall.event,
+        action: context.event,
         code: err instanceof GolfEngineError ? err.code : 'ERROR',
         message,
-        ...actor(currentCall.socket),
+        ...actor(context.socket),
       });
     }
     callback({ ok: false, error: message });
@@ -201,6 +203,49 @@ function sendChatHistory(socket: Socket<ClientToServerEvents, ServerToClientEven
 }
 
 /**
+ * Self-check for the final round, written to the log. When someone goes out, record who is owed
+ * a final turn (everyone else, in seat order after them); log each final turn as it's taken; and
+ * when the hole is scored, compare who actually took one against who was owed one. A line
+ * `final_round_MISMATCH` means a player's final turn really was skipped by the server, while
+ * `final_round_ok` means the server gave everyone their turn. Every call here with the previous
+ * phase 'final-turns' comes from a swap or discard, i.e. a final turn just ended.
+ */
+function traceFinalRound(previous: GameState, next: GameState, room: RoomRecord): void {
+  if (previous.phase === 'turn' && next.phase === 'final-turns') {
+    const n = next.players.length;
+    const finisherIndex = next.players.findIndex((p) => p.id === next.finisherId);
+    room.finalRoundTrace = {
+      expected: Array.from({ length: n - 1 }, (_, i) => next.players[(finisherIndex + 1 + i) % n].name),
+      taken: [],
+    };
+    return;
+  }
+  if (previous.phase !== 'final-turns' || !room.finalRoundTrace) return;
+
+  const trace = room.finalRoundTrace;
+  const by = previous.players[previous.currentPlayerIndex]?.name ?? '?';
+  trace.taken.push(by);
+  logEvent('final_turn_taken', {
+    room: room.code,
+    hole: next.holeNumber,
+    by,
+    taken: trace.taken.length,
+    owed: trace.expected.length,
+    next: next.phase === 'final-turns' ? next.players[next.currentPlayerIndex]?.name : 'hole scored',
+  });
+  if (next.phase === 'complete') {
+    const ok = trace.taken.join(',') === trace.expected.join(',');
+    logEvent(ok ? 'final_round_ok' : 'final_round_MISMATCH', {
+      room: room.code,
+      hole: next.holeNumber,
+      expected: trace.expected.join(','),
+      taken: trace.taken.join(','),
+    });
+    room.finalRoundTrace = null;
+  }
+}
+
+/**
  * Compares the state before and after a game action to decide whether anyone needs a "come back"
  * push notification. Call this right after applying an action, with `previous` being the state
  * as it was *before* that action (every handler already has this in scope as `state`, captured
@@ -214,7 +259,10 @@ function notifyOnStateChange(previous: GameState, room: RoomRecord): void {
   const next = room.gameState;
   if (!next) return;
 
+  traceFinalRound(previous, next, room);
+
   if (previous.phase !== 'peek' && next.phase === 'peek') {
+    room.finalRoundTrace = null;
     logEvent('hole_started', { room: room.code, hole: next.holeNumber, dealer: next.players[next.dealerIndex]?.name });
     for (const player of next.players) {
       pushUnlessFocused(room, player.id, {
@@ -325,8 +373,9 @@ async function nudgePeekStragglers(room: RoomRecord, state: GameState, nudgerId:
 }
 
 io.on('connection', (socket: Socket<ClientToServerEvents, ServerToClientEvents, object, SocketData>) => {
-  socket.onAny((event: string) => {
-    currentCall = { event, socket };
+  socket.onAny((event: string, ...args: unknown[]) => {
+    const callback = args[args.length - 1];
+    if (typeof callback === 'function') callContexts.set(callback, { event, socket });
   });
 
   socket.on('room:create', ({ playerName }, callback) => {
@@ -549,7 +598,11 @@ io.on('connection', (socket: Socket<ClientToServerEvents, ServerToClientEvents, 
         hole: state.holeNumber,
         phase: state.phase,
         holesScored: Math.max(0, ...state.players.map((p) => p.holeScores.length)),
+        // If this cut a final round short, show who was owed a turn and who had taken one.
+        finalRoundOwed: room.finalRoundTrace?.expected.join(','),
+        finalRoundTaken: room.finalRoundTrace?.taken.join(','),
       });
+      room.finalRoundTrace = null;
       room.gameState = endMatch(state);
       broadcastGameState(room.gameState);
       return null;

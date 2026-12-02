@@ -18,6 +18,9 @@ export interface RoomRecord {
   lastNudgeAtByTarget: Map<string, number>;
   /** Most recent chat messages, oldest first. In memory only — cleared by a server restart. */
   chat: ChatMessage[];
+  /** Who still owed a final turn vs who actually took one, for the current hole's final round. Only
+   *  used to log a self-check when the hole is scored; null outside a final round. */
+  finalRoundTrace: { expected: string[]; taken: string[] } | null;
   /** playerId -> recent send times (epoch ms), for the chat rate limit. */
   chatSendTimesByPlayerId: Map<string, number[]>;
 }
@@ -58,6 +61,7 @@ export class RoomStore {
       focusedByPlayerId: new Map(),
       lastNudgeAtByTarget: new Map(),
       chat: [],
+      finalRoundTrace: null,
       chatSendTimesByPlayerId: new Map(),
     };
     this.rooms.set(code, room);

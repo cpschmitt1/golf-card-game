@@ -298,6 +298,9 @@ function notifyOnStateChange(previous: GameState, room: RoomRecord): void {
       hole: next.holeNumber,
       finisher: next.players.find((p) => p.id === next.finisherId)?.name,
       turnsOwed: next.finalTurnsRemaining,
+      // Everyone in the game in turn order, with whether their app is connected. A seat for someone
+      // who isn't really playing (a duplicate join, a player who left) would show up here.
+      seats: next.players.map((p) => `${p.name}${p.connected ? '' : '(offline)'}`).join(','),
     });
   }
 
